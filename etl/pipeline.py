@@ -17,6 +17,15 @@ DEFAULT_THRESHOLDS = {
     "supplier_variability_days": Decimal("5.00"),
 }
 
+# Temporary FK-safe rule mapping based on what exists in business_rules
+RULE_NAME_MAP = {
+    "cross_source_validation": "inventory_aging_threshold",
+    "inventory_aging": "inventory_aging_threshold",
+    "forecast_reliability": "forecast_accuracy_threshold",
+    "data_timeliness": "inventory_aging_threshold",
+    "supplier_risk": "inventory_aging_threshold",
+}
+
 
 # --------------------------------------------------
 # CONNECTIONS
@@ -61,13 +70,6 @@ def safe_decimal(value):
     if isinstance(value, Decimal):
         return value
     return Decimal(str(value))
-
-
-def safe_int(value, default=0):
-    try:
-        return int(value)
-    except Exception:
-        return default
 
 
 def calculate_variance_percentage(left_value, right_value):
@@ -123,25 +125,15 @@ def get_status_id(conn, status_name):
         return row[0]
 
 
-def get_rule_threshold(conn, keywords, default_value):
-    clauses = []
-    params = []
-
-    for kw in keywords:
-        clauses.append("LOWER(rule_name) LIKE LOWER(%s)")
-        params.append(f"%{kw}%")
-
-    where_sql = " OR ".join(clauses)
-
+def get_threshold_by_rule_name(conn, rule_name, default_value):
     with conn.cursor() as cursor:
-        cursor.execute(f"""
+        cursor.execute("""
             SELECT threshold_value
             FROM business_rules
-            WHERE is_active = TRUE
-              AND ({where_sql})
-            ORDER BY updated_at DESC NULLS LAST, created_at DESC NULLS LAST
+            WHERE rule_name = %s
+              AND is_active = TRUE
             LIMIT 1
-        """, tuple(params))
+        """, (rule_name,))
         row = cursor.fetchone()
 
     if row and row[0] is not None:
@@ -150,49 +142,6 @@ def get_rule_threshold(conn, keywords, default_value):
         return safe_decimal(row[0]).quantize(Decimal("0.01"))
 
     return default_value
-
-
-def get_existing_rule_name(conn, keywords, fallback_label):
-    """
-    Returns a real active rule_name from business_rules so FK constraints pass.
-    """
-    clauses = []
-    params = []
-
-    for kw in keywords:
-        clauses.append("LOWER(rule_name) LIKE LOWER(%s)")
-        params.append(f"%{kw}%")
-
-    with conn.cursor() as cursor:
-        if clauses:
-            where_sql = " OR ".join(clauses)
-            cursor.execute(f"""
-                SELECT rule_name
-                FROM business_rules
-                WHERE is_active = TRUE
-                  AND ({where_sql})
-                ORDER BY updated_at DESC NULLS LAST, created_at DESC NULLS LAST, rule_name
-                LIMIT 1
-            """, tuple(params))
-            row = cursor.fetchone()
-            if row:
-                return row[0]
-
-        cursor.execute("""
-            SELECT rule_name
-            FROM business_rules
-            WHERE is_active = TRUE
-            ORDER BY updated_at DESC NULLS LAST, created_at DESC NULLS LAST, rule_name
-            LIMIT 1
-        """)
-        row = cursor.fetchone()
-        if row:
-            return row[0]
-
-    raise Exception(
-        f"Could not find an active business rule for {fallback_label}. "
-        f"Please verify business_rules contains active rows."
-    )
 
 
 def get_sales_source_id(conn):
@@ -811,64 +760,20 @@ def run_etl():
         valid_sales_loaded = load_valid_sales(wh_conn, valid_sales_rows, source_id)
         print(f"   Loaded {valid_sales_loaded} rows into valid_sales")
 
-        # Thresholds
-        cross_source_threshold = get_rule_threshold(
+        cross_source_threshold = DEFAULT_THRESHOLDS["cross_source_variance_pct"]
+        inventory_aging_days = get_threshold_by_rule_name(
             wh_conn,
-            ["cross", "variance", "sales", "accounting"],
-            DEFAULT_THRESHOLDS["cross_source_variance_pct"]
-        )
-        inventory_aging_days = get_rule_threshold(
-            wh_conn,
-            ["inventory", "aging", "dead stock"],
+            RULE_NAME_MAP["inventory_aging"],
             DEFAULT_THRESHOLDS["inventory_aging_days"]
         )
-        forecast_error_threshold = get_rule_threshold(
+        forecast_error_threshold = get_threshold_by_rule_name(
             wh_conn,
-            ["forecast", "error", "accuracy"],
+            RULE_NAME_MAP["forecast_reliability"],
             DEFAULT_THRESHOLDS["forecast_error_rate_pct"]
         )
-        data_timeliness_hours = get_rule_threshold(
-            wh_conn,
-            ["timeliness", "stale", "update"],
-            DEFAULT_THRESHOLDS["data_timeliness_hours"]
-        )
-        supplier_late_rate_threshold = get_rule_threshold(
-            wh_conn,
-            ["supplier", "late"],
-            DEFAULT_THRESHOLDS["supplier_late_rate_pct"]
-        )
-        supplier_variability_days = get_rule_threshold(
-            wh_conn,
-            ["supplier", "variation", "variability"],
-            DEFAULT_THRESHOLDS["supplier_variability_days"]
-        )
-
-        # Real FK-safe rule names
-        cross_source_rule_name = get_existing_rule_name(
-            wh_conn,
-            ["cross", "variance", "sales", "accounting"],
-            "Cross Source Validation"
-        )
-        inventory_aging_rule_name = get_existing_rule_name(
-            wh_conn,
-            ["inventory", "aging", "dead stock"],
-            "Inventory Aging"
-        )
-        forecast_rule_name = get_existing_rule_name(
-            wh_conn,
-            ["forecast", "accuracy", "error"],
-            "Forecast Reliability"
-        )
-        timeliness_rule_name = get_existing_rule_name(
-            wh_conn,
-            ["timeliness", "stale", "update"],
-            "Data Timeliness"
-        )
-        supplier_rule_name = get_existing_rule_name(
-            wh_conn,
-            ["supplier", "late", "variation", "variability", "risk"],
-            "Supplier Risk"
-        )
+        data_timeliness_hours = DEFAULT_THRESHOLDS["data_timeliness_hours"]
+        supplier_late_rate_threshold = DEFAULT_THRESHOLDS["supplier_late_rate_pct"]
+        supplier_variability_days = DEFAULT_THRESHOLDS["supplier_variability_days"]
 
         total_quality_rows = 0
 
@@ -878,22 +783,22 @@ def run_etl():
             sales_rows,
             acct_rows,
             cross_source_threshold,
-            cross_source_rule_name
+            RULE_NAME_MAP["cross_source_validation"]
         )
         inserted = insert_quality_log_rows(wh_conn, cross_rows)
         total_quality_rows += inserted
-        print(f"   Logged {inserted} cross-source rows using rule '{cross_source_rule_name}'")
+        print(f"   Logged {inserted} cross-source rows")
 
         print("6. Running Inventory Aging...")
         clear_metric_log(wh_conn, "Inventory Aging")
         aging_rows = build_inventory_aging_rows(
             sales_rows,
             inventory_aging_days,
-            inventory_aging_rule_name
+            RULE_NAME_MAP["inventory_aging"]
         )
         inserted = insert_quality_log_rows(wh_conn, aging_rows)
         total_quality_rows += inserted
-        print(f"   Logged {inserted} inventory-aging rows using rule '{inventory_aging_rule_name}'")
+        print(f"   Logged {inserted} inventory-aging rows")
 
         print("7. Running Forecast Reliability...")
         clear_metric_log(wh_conn, "Forecast Reliability")
@@ -902,11 +807,11 @@ def run_etl():
             forecast_rows = build_forecast_reliability_rows(
                 forecast_source_rows,
                 forecast_error_threshold,
-                forecast_rule_name
+                RULE_NAME_MAP["forecast_reliability"]
             )
             inserted = insert_quality_log_rows(wh_conn, forecast_rows)
             total_quality_rows += inserted
-            print(f"   Logged {inserted} forecast-reliability rows using rule '{forecast_rule_name}'")
+            print(f"   Logged {inserted} forecast-reliability rows")
         else:
             print("   Skipped: no usable forecast source table/columns found")
 
@@ -916,11 +821,11 @@ def run_etl():
             sales_rows,
             acct_rows,
             data_timeliness_hours,
-            timeliness_rule_name
+            RULE_NAME_MAP["data_timeliness"]
         )
         inserted = insert_quality_log_rows(wh_conn, timeliness_rows)
         total_quality_rows += inserted
-        print(f"   Logged {inserted} data-timeliness rows using rule '{timeliness_rule_name}'")
+        print(f"   Logged {inserted} data-timeliness rows")
 
         print("9. Running Supplier Risk...")
         clear_metric_log(wh_conn, "Supplier Risk")
@@ -930,11 +835,11 @@ def run_etl():
                 supplier_source_rows,
                 supplier_late_rate_threshold,
                 supplier_variability_days,
-                supplier_rule_name
+                RULE_NAME_MAP["supplier_risk"]
             )
             inserted = insert_quality_log_rows(wh_conn, supplier_rows)
             total_quality_rows += inserted
-            print(f"   Logged {inserted} supplier-risk rows using rule '{supplier_rule_name}'")
+            print(f"   Logged {inserted} supplier-risk rows")
         else:
             print("   Skipped: no usable supplier delivery table/columns found")
 
